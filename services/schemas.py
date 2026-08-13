@@ -1,52 +1,65 @@
 """
 services/schemas.py
 
-Centralized data models used across the AI Research Agent.
-
-These schemas preserve metadata throughout the research pipeline,
-allowing the Writer Agent to generate professional reports with
-proper citations, references, and appendices.
-
-Nothing in the pipeline should convert structured data into raw text.
-Each stage should pass these models forward.
+Centralized Pydantic models used throughout the research pipeline.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Optional, Literal
 
 from pydantic import BaseModel, Field
 
 
 # ============================================================
-# Google Search Result
+# Research Plan
+# ============================================================
+
+class ResearchPlanOutput(BaseModel):
+    """
+    Output produced by the Planner Agent.
+    """
+
+    framing: str = ""
+
+    questions: List[str] = Field(
+        default_factory=list,
+        min_length=4,
+        max_length=6,
+    )
+
+
+# ============================================================
+# Search Result
 # ============================================================
 
 class SearchResult(BaseModel):
-    """
-    Represents a single search result returned by Serper.
-    """
 
     title: str
+
     url: str
+
     snippet: str = ""
 
     domain: str = ""
 
     rank: int = 0
 
-    retrieved_at: datetime = Field(default_factory=datetime.utcnow)
+    research_question: str = ""
+
+    search_query: str = ""
+
+    retrieved_at: datetime = Field(
+        default_factory=datetime.utcnow
+    )
 
 
 # ============================================================
-# Website Reader Output
+# Scraped Page
 # ============================================================
 
 class ScrapedPage(BaseModel):
-    """
-    Represents readable content extracted from a webpage.
-    """
 
     title: str = ""
 
@@ -62,8 +75,15 @@ class ScrapedPage(BaseModel):
 
     characters: int = 0
 
-    retrieved_at: datetime = Field(default_factory=datetime.utcnow)
+    research_question: str = ""
 
+    search_query: str = ""
+
+    retrieved_at: datetime = Field(
+        default_factory=datetime.utcnow
+    )
+        # Python-assigned deterministic source ID.
+    source_id: Optional[str] = None
 
 # ============================================================
 # Wikipedia
@@ -100,9 +120,6 @@ class ArxivPaper(BaseModel):
 # ============================================================
 
 class SourceReference(BaseModel):
-    """
-    Source metadata used inside the final report.
-    """
 
     source_id: str = ""
 
@@ -118,27 +135,18 @@ class SourceReference(BaseModel):
 
     characters: int = 0
 
-    # Assigned deterministically by reference_formatter.py once the
-    # final, de-duplicated reference list is built. Never set by an LLM.
     ref_number: int = 0
 
 
 # ============================================================
-# Evidence Index Entry
+# Evidence Item
 # ============================================================
 
 class EvidenceItem(BaseModel):
-    """
-    One citable unit of evidence, tagged with a short, stable ID
-    (e.g. "S3", "P1", "W1", "A2") that agents cite instead of
-    reproducing title/domain/url text. Python resolves the ID back
-    to full metadata -- this is what stops metadata from drifting or
-    disappearing across LLM-to-LLM handoffs.
-    """
 
     source_id: str
 
-    source_type: str  # "search_result" | "webpage" | "wikipedia" | "arxiv"
+    source_type: str
 
     title: str = ""
 
@@ -152,11 +160,10 @@ class EvidenceItem(BaseModel):
 
 
 # ============================================================
-# Structured LLM stage outputs (CrewAI output_pydantic)
+# Organized Findings
 # ============================================================
 
 class OrganizedFinding(BaseModel):
-    """One finding produced by the Researcher (organization) stage."""
 
     research_question: str
 
@@ -164,75 +171,86 @@ class OrganizedFinding(BaseModel):
 
     evidence: str
 
-    # Short evidence IDs only (e.g. ["S1", "P4"]) -- never full metadata.
-    source_ids: List[str] = Field(default_factory=list)
+    source_ids: List[str] = Field(
+        default_factory=list
+    )
 
 
 class OrganizedFindingsOutput(BaseModel):
-    """Structured output_pydantic contract for the Researcher task."""
 
-    findings: List[OrganizedFinding] = Field(default_factory=list)
+    findings: List[OrganizedFinding] = Field(
+        default_factory=list
+    )
+
+
+# ============================================================
+# Verified Findings
+# ============================================================
+
+VerificationStatus = Literal[
+    "SUPPORTED",
+    "PARTIALLY_SUPPORTED",
+    "CONTRADICTED",
+    "INSUFFICIENT_EVIDENCE",
+]
 
 
 class VerifiedFinding(BaseModel):
-    """One finding produced by the Verifier stage."""
-
     research_question: str
-
     finding: str
-
     evidence: str
-
     analysis: str
-
-    confidence: str = "High"  # High | Medium | Low
-
-    source_ids: List[str] = Field(default_factory=list)
+    confidence: str = "High"
+    verification_status: VerificationStatus = "SUPPORTED"
+    source_ids: List[str] = Field(
+        default_factory=list
+    )
 
 
 class VerifiedFindingsOutput(BaseModel):
-    """Structured output_pydantic contract for the Verifier task."""
+    findings: List[VerifiedFinding] = Field(
+        default_factory=list
+    )
 
-    findings: List[VerifiedFinding] = Field(default_factory=list)
-
+# ============================================================
+# Writer
+# ============================================================
 
 class KeyStatistic(BaseModel):
+
     label: str
+
     value: str
+
     context: str = ""
 
 
 class WriterNarrative(BaseModel):
-    """
-    Structured output_pydantic contract for the Writer task.
-
-    The Writer ONLY produces narrative prose. It never produces
-    References or Appendix -- those are built deterministically by
-    Python (reference_formatter.py / report_builder.py) directly from
-    the ResearchBundle, so they can never be invented or dropped.
-    """
 
     executive_summary: str = ""
+
     research_objectives: str = ""
+
     methodology: str = ""
-    key_statistics: List[KeyStatistic] = Field(default_factory=list)
+
+    key_statistics: List[KeyStatistic] = Field(
+        default_factory=list
+    )
+
     future_outlook: str = ""
+
     recommendations: str = ""
+
     limitations: str = ""
+
     conclusion: str = ""
 
 
 # ============================================================
-# Verified Finding (final, resolved form used by the report)
+# Final Research Finding
 # ============================================================
 
 class ResearchFinding(BaseModel):
-    """
-    A verified research finding with fully resolved source metadata.
-
-    `sources` is populated by Python (resolving `source_ids` against
-    the evidence index) -- never written directly by an LLM.
-    """
 
     question: str
 
@@ -244,7 +262,9 @@ class ResearchFinding(BaseModel):
 
     confidence: str = "High"
 
-    sources: List[SourceReference] = Field(default_factory=list)
+    sources: List[SourceReference] = Field(
+        default_factory=list
+    )
 
 
 # ============================================================
@@ -252,89 +272,175 @@ class ResearchFinding(BaseModel):
 # ============================================================
 
 class ResearchBundle(BaseModel):
-    """
-    Everything collected by the deterministic Research Service.
-
-    This object is passed through the pipeline.
-
-    Research Service
-            ↓
-    Verifier Agent
-            ↓
-    Writer Agent
-            ↓
-    PDF Generator
-    """
 
     topic: str
 
-    # Raw Search Results
-    search_results: List[SearchResult] = Field(default_factory=list)
+    # Planner questions.
+    research_questions: List[str] = Field(
+        default_factory=list
+    )
 
-    # Readable webpages
-    pages: List[ScrapedPage] = Field(default_factory=list)
+    # All candidates returned by search.
+    search_results: List[SearchResult] = Field(
+        default_factory=list
+    )
 
-    # Wikipedia
+    # Every attempted webpage.
+    pages: List[ScrapedPage] = Field(
+        default_factory=list
+    )
+
     wikipedia: Optional[WikipediaSummary] = None
 
-    # Academic Papers
-    arxiv_papers: List[ArxivPaper] = Field(default_factory=list)
+    arxiv_papers: List[ArxivPaper] = Field(
+        default_factory=list
+    )
 
-    # Verified Findings
-    findings: List[ResearchFinding] = Field(default_factory=list)
+    findings: List[ResearchFinding] = Field(
+        default_factory=list
+    )
+    source_registry: List[SourceReference] = Field(
+        default_factory=list
+    )
+    # ========================================================
+    # Source Collection State
+    # ========================================================
+
+    collection_status: str = "PENDING"
+
+    requested_source_count: int = 0
+
+    search_rounds: int = 0
+
+    source_attempts: int = 0
+
+    # Number of questions for which at least one usable
+    # source was successfully collected.
+    covered_question_count: int = 0
+
+    # Questions that still do not have a usable source.
+    uncovered_questions: List[str] = Field(
+        default_factory=list
+    )
+
+    @property
+    def successful_page_count(self) -> int:
+
+        return sum(
+            1
+            for page in self.pages
+            if page.success
+        )
+
+    @property
+    def failed_page_count(self) -> int:
+
+        return sum(
+            1
+            for page in self.pages
+            if not page.success
+        )
+
+    @property
+    def all_questions_covered(self) -> bool:
+
+        return (
+            len(self.uncovered_questions) == 0
+            and len(self.research_questions) > 0
+        )
 
 
 # ============================================================
-# Appendix Entry
+# Appendix
 # ============================================================
 
 class AppendixEntry(BaseModel):
-    """One row of the 'every processed webpage' appendix table."""
 
     title: str
+
     domain: str
+
     url: str
-    status: str  # "Success" | "Failed"
+
+    status: str
+
     characters: int = 0
+
     retrieved_at: Optional[datetime] = None
 
+    # Python-assigned Source ID for successfully
+    # readable webpages.
+    source_id: Optional[str] = None
 
 # ============================================================
-# Final Structured Report Model
+# Final Report
 # ============================================================
+
+ResearchReportStatus = Literal[
+    "COMPLETED",
+    "COMPLETED_WITH_WARNINGS",
+    "FAILED",
+]
+
 
 class ReportModel(BaseModel):
-    """
-    The single, render-agnostic representation of the final report.
-
-    Built once by report_builder.py from (topic, WriterNarrative,
-    List[ResearchFinding], ResearchBundle). Both the HTML renderer and
-    the PDF/DOCX renderers render off this same object, so there is
-    only one source of truth for what the report contains.
-    """
 
     title: str
-    topic: str
-    generated_at: datetime = Field(default_factory=datetime.utcnow)
 
-    toc: List[str] = Field(default_factory=list)
+    topic: str
+
+    generated_at: datetime = Field(
+        default_factory=datetime.utcnow
+    )
+
+    # --------------------------------------------------------
+    # Overall production status
+    # --------------------------------------------------------
+
+    status: ResearchReportStatus = "COMPLETED"
+
+    planned_question_count: int = 0
+
+    answered_question_count: int = 0
+
+    unanswered_questions: List[str] = Field(
+        default_factory=list
+    )
+
+    toc: List[str] = Field(
+        default_factory=list
+    )
 
     executive_summary: str = ""
+
     research_objectives: str = ""
-    research_questions: List[str] = Field(default_factory=list)
+
+    research_questions: List[str] = Field(
+        default_factory=list
+    )
+
     methodology: str = ""
 
-    findings: List[ResearchFinding] = Field(default_factory=list)
+    findings: List[ResearchFinding] = Field(
+        default_factory=list
+    )
 
-    key_statistics: List[KeyStatistic] = Field(default_factory=list)
+    key_statistics: List[KeyStatistic] = Field(
+        default_factory=list
+    )
 
     future_outlook: str = ""
+
     recommendations: str = ""
+
     limitations: str = ""
+
     conclusion: str = ""
 
-    # Built deterministically by reference_formatter.py
-    references: List[SourceReference] = Field(default_factory=list)
+    references: List[SourceReference] = Field(
+        default_factory=list
+    )
 
-    # Every webpage the Research Service attempted, success or failure
-    appendix: List[AppendixEntry] = Field(default_factory=list)
+    appendix: List[AppendixEntry] = Field(
+        default_factory=list
+    )

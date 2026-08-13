@@ -3,24 +3,24 @@ services/reference_formatter.py
 
 Deterministic, non-LLM construction of:
 
-1. An "evidence index" -- every citable item collected by the
-   Research Service, tagged with a short, stable ID (S1, P2, W1, A3).
-   Agents cite these IDs instead of reproducing title/domain/url text,
-   which is what stops metadata from being lost or invented across
-   LLM-to-LLM handoffs.
+1. Evidence index
+2. Source ID -> real metadata resolution
+3. De-duplicated numbered references
+4. Appendix of attempted webpages
 
-2. A de-duplicated, numbered reference list (IEEE-style) built
-   straight from the ResearchBundle. The LLM never writes references;
-   Python builds them here, always.
+IMPORTANT:
 
-3. The appendix -- every webpage the Research Service attempted,
-   success or failure.
+Source IDs for successful webpages are assigned by
+ResearchCrew and stored on ScrapedPage.source_id.
 
-Nothing in this file calls an LLM.
+This module MUST NOT generate new webpage Source IDs.
+
+The Python-assigned Source ID is the canonical identity.
 """
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Dict, List
 
 from services.schemas import (
@@ -31,26 +31,48 @@ from services.schemas import (
 )
 
 
-def build_evidence_index(bundle: ResearchBundle) -> Dict[str, EvidenceItem]:
+# ============================================================
+# EVIDENCE INDEX
+# ============================================================
+
+def build_evidence_index(
+    bundle: ResearchBundle,
+) -> Dict[str, EvidenceItem]:
     """
-    Assign a short, stable ID to every citable piece of evidence in the
-    bundle, in a fixed, deterministic order:
+    Build the canonical evidence index.
 
-        Google search results -> S1, S2, ...
-        Successfully read webpages -> P1, P2, ...
-        Wikipedia -> W1
-        arXiv papers -> A1, A2, ...
+    Source ID ownership:
 
-    This function is the single source of truth for ID assignment --
-    research_formatter.py (evidence shown to the LLM) and this module's
-    own `resolve_source_ids` (evidence resolved back for the report)
-    both call it, so IDs can never drift apart.
+        Search results:
+            S1, S2, ...
+
+        Successfully read webpages:
+            uses page.source_id assigned by ResearchCrew
+
+        Wikipedia:
+            W1
+
+        arXiv:
+            A1, A2, ...
+
+    IMPORTANT:
+
+    Webpage IDs are NEVER regenerated here.
     """
 
     index: Dict[str, EvidenceItem] = {}
 
-    for i, result in enumerate(bundle.search_results, start=1):
+    # --------------------------------------------------------
+    # Search results
+    # --------------------------------------------------------
+
+    for i, result in enumerate(
+        bundle.search_results,
+        start=1,
+    ):
+
         source_id = f"S{i}"
+
         index[source_id] = EvidenceItem(
             source_id=source_id,
             source_type="search_result",
@@ -60,10 +82,24 @@ def build_evidence_index(bundle: ResearchBundle) -> Dict[str, EvidenceItem]:
             retrieved_at=result.retrieved_at,
         )
 
-    for i, page in enumerate(bundle.pages, start=1):
+    # --------------------------------------------------------
+    # Successfully read webpages
+    #
+    # Use page.source_id assigned by ResearchCrew.
+    # --------------------------------------------------------
+
+    for page in bundle.pages:
+
         if not page.success:
             continue
-        source_id = f"P{i}"
+
+        source_id = page.source_id
+
+        if not source_id:
+            # Successful webpage without a Python-assigned
+            # Source ID is not safely citable.
+            continue
+
         index[source_id] = EvidenceItem(
             source_id=source_id,
             source_type="webpage",
@@ -74,7 +110,15 @@ def build_evidence_index(bundle: ResearchBundle) -> Dict[str, EvidenceItem]:
             characters=page.characters,
         )
 
-    if bundle.wikipedia and bundle.wikipedia.found:
+    # --------------------------------------------------------
+    # Wikipedia
+    # --------------------------------------------------------
+
+    if (
+        bundle.wikipedia
+        and bundle.wikipedia.found
+    ):
+
         index["W1"] = EvidenceItem(
             source_id="W1",
             source_type="wikipedia",
@@ -83,8 +127,17 @@ def build_evidence_index(bundle: ResearchBundle) -> Dict[str, EvidenceItem]:
             domain="wikipedia.org",
         )
 
-    for i, paper in enumerate(bundle.arxiv_papers, start=1):
+    # --------------------------------------------------------
+    # arXiv
+    # --------------------------------------------------------
+
+    for i, paper in enumerate(
+        bundle.arxiv_papers,
+        start=1,
+    ):
+
         source_id = f"A{i}"
+
         index[source_id] = EvidenceItem(
             source_id=source_id,
             source_type="arxiv",
@@ -96,27 +149,51 @@ def build_evidence_index(bundle: ResearchBundle) -> Dict[str, EvidenceItem]:
     return index
 
 
+# ============================================================
+# SOURCE ID RESOLUTION
+# ============================================================
+
 def resolve_source_ids(
-    source_ids: List[str], index: Dict[str, EvidenceItem]
+    source_ids: List[str],
+    index: Dict[str, EvidenceItem],
 ) -> List[SourceReference]:
     """
-    Turn a list of LLM-cited IDs (e.g. ["S1", "P4"]) into fully
-    resolved SourceReference objects. Unknown / hallucinated IDs are
-    silently dropped rather than turned into fake sources -- this is
-    the enforcement point that makes "never invent citations" a code
-    guarantee instead of a prompt instruction.
+    Resolve LLM-provided Source IDs against the deterministic
+    Python-created evidence index.
+
+    Unknown IDs are rejected.
+
+    URLs/titles/domains are never converted into Source IDs.
     """
 
     resolved: List[SourceReference] = []
-    seen_urls = set()
+
+    seen_urls: set[str] = set()
 
     for source_id in source_ids:
-        item = index.get(source_id.strip())
-        if item is None or not item.url:
+
+        normalized_id = (
+            str(source_id)
+            .strip()
+            .upper()
+        )
+
+        item = index.get(
+            normalized_id
+        )
+
+        if item is None:
             continue
+
+        if not item.url:
+            continue
+
         if item.url in seen_urls:
             continue
-        seen_urls.add(item.url)
+
+        seen_urls.add(
+            item.url
+        )
 
         resolved.append(
             SourceReference(
@@ -125,7 +202,10 @@ def resolve_source_ids(
                 url=item.url,
                 domain=item.domain,
                 source_type=item.source_type,
-                retrieved_at=item.retrieved_at or __import__("datetime").datetime.utcnow(),
+                retrieved_at=(
+                    item.retrieved_at
+                    or datetime.utcnow()
+                ),
                 characters=item.characters,
             )
         )
@@ -133,101 +213,159 @@ def resolve_source_ids(
     return resolved
 
 
+# ============================================================
+# REFERENCE LIST
+# ============================================================
+
 def build_reference_list(
     findings_sources: List[List[SourceReference]],
     bundle: ResearchBundle,
 ) -> List[SourceReference]:
     """
-    Build the final, de-duplicated, numbered reference list for the
-    report's References section.
+    Build the final reference list ONLY from sources actually
+    cited by verified findings.
 
-    Includes every source actually cited by a finding, plus Wikipedia
-    and arXiv papers if they were used (they back the Methodology /
-    background context even when not tied to one specific finding).
-    De-duplicated by URL. Numbered in first-seen order (ref_number is
-    1-indexed, matching the IEEE [1], [2], ... style).
+    Source policy:
+
+    - Sources cited by findings -> References
+    - Unused Wikipedia -> excluded
+    - Unused arXiv -> excluded
+    - Failed webpages -> excluded
+    - Duplicate URLs -> de-duplicated
+
+    The Appendix remains responsible for showing every attempted
+    webpage, including failed sources.
     """
 
     seen_urls: Dict[str, SourceReference] = {}
 
+    # --------------------------------------------------------
+    # Only sources actually used by verified findings.
+    # --------------------------------------------------------
+
     for sources in findings_sources:
-        for src in sources:
-            if src.url not in seen_urls:
-                seen_urls[src.url] = src
 
-    if bundle.wikipedia and bundle.wikipedia.found and bundle.wikipedia.url:
-        if bundle.wikipedia.url not in seen_urls:
-            seen_urls[bundle.wikipedia.url] = SourceReference(
-                source_id="W1",
-                title=bundle.wikipedia.title or "Wikipedia",
-                url=bundle.wikipedia.url,
-                domain="wikipedia.org",
-                source_type="wikipedia",
-                retrieved_at=__import__("datetime").datetime.utcnow(),
-            )
+        for source in sources:
 
-    for i, paper in enumerate(bundle.arxiv_papers, start=1):
-        if paper.url and paper.url not in seen_urls:
-            seen_urls[paper.url] = SourceReference(
-                source_id=f"A{i}",
-                title=paper.title,
-                url=paper.url,
-                domain="arxiv.org",
-                source_type="arxiv",
-                retrieved_at=__import__("datetime").datetime.utcnow(),
-            )
+            if not source.url:
+                continue
 
-    references = list(seen_urls.values())
-    for i, ref in enumerate(references, start=1):
-        ref.ref_number = i
+            if source.url not in seen_urls:
+                seen_urls[source.url] = source
+
+    # --------------------------------------------------------
+    # Assign final IEEE reference numbers.
+    #
+    # Order = first appearance in verified findings.
+    # --------------------------------------------------------
+
+    references = list(
+        seen_urls.values()
+    )
+
+    for number, reference in enumerate(
+        references,
+        start=1,
+    ):
+        reference.ref_number = number
 
     return references
+# ============================================================
+# APPENDIX
+# ============================================================
 
-
-def build_appendix(bundle: ResearchBundle) -> List[AppendixEntry]:
+def build_appendix(
+    bundle: ResearchBundle,
+) -> List[AppendixEntry]:
     """
-    Every webpage the Research Service attempted, success or failure,
-    for the Appendix. This is independent of the evidence index (which
-    only includes *successful* pages, since only those are citable).
+    Include every attempted webpage in the appendix.
+
+    Failed pages remain visible here.
+
+    Important:
+
+    Appendix status is independent from citation eligibility.
     """
 
-    entries: List[AppendixEntry] = []
+    entries: List[
+        AppendixEntry
+    ] = []
 
     for page in bundle.pages:
+
         entries.append(
             AppendixEntry(
-                title=page.title or page.url,
+                title=(
+                    page.title
+                    or page.url
+                ),
                 domain=page.domain,
                 url=page.url,
-                status="Success" if page.success else "Failed",
+                status=(
+                    "Success"
+                    if page.success
+                    else "Failed"
+                ),
                 characters=page.characters,
                 retrieved_at=page.retrieved_at,
+                source_id=(
+                    page.source_id
+                    if page.success
+                    else None
+                ),
             )
         )
 
     return entries
 
 
-def format_ieee_reference_text(ref: SourceReference) -> str:
-    """Render one reference as an IEEE-style block of text."""
+# ============================================================
+# IEEE REFERENCE FORMAT
+# ============================================================
 
-    retrieved = ref.retrieved_at.strftime("%Y-%m-%d") if ref.retrieved_at else "Unknown"
+def format_ieee_reference_text(
+    ref: SourceReference,
+) -> str:
+    """
+    Render one reference.
+    """
+
+    retrieved = (
+        ref.retrieved_at.strftime(
+            "%Y-%m-%d"
+        )
+        if ref.retrieved_at
+        else "Unknown"
+    )
 
     return (
         f"[{ref.ref_number}]\n"
         f"Title: {ref.title}\n"
-        f"Domain: {ref.domain or 'Unknown'}\n"
+        f"Domain: "
+        f"{ref.domain or 'Unknown'}\n"
         f"URL: {ref.url}\n"
         f"Retrieved: {retrieved}"
     )
-    
-def format_citations(sources: list[SourceReference]) -> str:
+
+
+# ============================================================
+# CITATIONS
+# ============================================================
+
+def format_citations(
+    sources: list[
+        SourceReference
+    ],
+) -> str:
     """
-    Returns IEEE-style citation text.
+    Convert resolved references into IEEE citation text.
 
     Example:
+
         [1]
+
         [1][3]
+
         [2][4][7]
     """
 
@@ -242,4 +380,7 @@ def format_citations(sources: list[SourceReference]) -> str:
         }
     )
 
-    return "".join(f"[{n}]" for n in numbers)
+    return "".join(
+        f"[{number}]"
+        for number in numbers
+    )

@@ -1,19 +1,18 @@
 """
 tasks/verification_task.py
 
-Creates the verification task.
+Creates the claim-level verification task.
 
-The Verifier receives organized findings produced by the Research
-Organization Agent and validates them.
+The Verifier receives:
+
+1. Organized findings produced by the Researcher.
+2. The ORIGINAL evidence packages produced by Python.
+3. The valid Python-assigned Source IDs.
 
 The Verifier NEVER performs research.
-
 The Verifier NEVER searches the web.
 
-It only validates, cleans, merges, and assigns confidence.
-
-The output is parsed directly into VerifiedFindingsOutput via
-CrewAI's output_pydantic.
+The Verifier validates claims against the original evidence.
 """
 
 from __future__ import annotations
@@ -29,122 +28,426 @@ from services.schemas import (
 def build_verification_task(
     agent: Agent,
     organized_findings: OrganizedFindingsOutput,
+    source_evidence_by_id: dict[str, str],
 ) -> Task:
+    """
+    Build the verification task.
 
-    findings_text = "\n\n".join(
-        f"""
-Research Question:
+    source_evidence_by_id is controlled by Python.
+
+    Example:
+
+        {
+            "P1": "...original evidence...",
+            "P2": "...original evidence...",
+        }
+
+    The LLM must never create Source IDs.
+    """
+
+    # ==========================================================
+    # VALID SOURCE IDs
+    # ==========================================================
+
+    valid_source_ids = set(
+        source_evidence_by_id.keys()
+    )
+
+    valid_source_ids_text = (
+        ", ".join(
+            sorted(
+                valid_source_ids,
+                key=lambda value: int(
+                    value[1:]
+                )
+                if value.startswith("P")
+                and value[1:].isdigit()
+                else 999999,
+            )
+        )
+    )
+
+    # ==========================================================
+    # BUILD VERIFICATION MATERIAL
+    # ==========================================================
+
+    findings_blocks: list[str] = []
+
+    for index, finding in enumerate(
+        organized_findings.findings,
+        start=1,
+    ):
+
+        researcher_source_ids = []
+
+        for source_id in finding.source_ids:
+
+            normalized = (
+                str(source_id)
+                .strip()
+                .upper()
+            )
+
+            # --------------------------------------------------
+            # Only allow IDs that Python actually assigned.
+            # --------------------------------------------------
+
+            if (
+                normalized
+                in valid_source_ids
+                and normalized
+                not in researcher_source_ids
+            ):
+
+                researcher_source_ids.append(
+                    normalized
+                )
+
+        # ------------------------------------------------------
+        # Retrieve ORIGINAL evidence.
+        # ------------------------------------------------------
+
+        original_evidence_blocks = []
+
+        for source_id in researcher_source_ids:
+
+            original_evidence = (
+                source_evidence_by_id.get(
+                    source_id,
+                    "",
+                )
+            )
+
+            if not original_evidence:
+                continue
+
+            original_evidence_blocks.append(
+                f"""
+======================================================================
+ORIGINAL SOURCE {source_id}
+======================================================================
+
+{original_evidence}
+"""
+            )
+
+        original_evidence_text = (
+            "\n".join(
+                original_evidence_blocks
+            )
+            if original_evidence_blocks
+            else
+            "NO ORIGINAL SOURCE EVIDENCE AVAILABLE."
+        )
+
+        findings_blocks.append(
+            f"""
+######################################################################
+RESEARCH FINDING {index}
+######################################################################
+
+RESEARCH QUESTION:
 {finding.research_question}
 
-Summary:
+RESEARCHER SUMMARY:
 {finding.summary}
 
-Evidence:
+RESEARCHER EVIDENCE:
 {finding.evidence}
 
-Source IDs:
-{", ".join(finding.source_ids)}
+RESEARCHER SOURCE IDS:
+{", ".join(researcher_source_ids)
+ if researcher_source_ids
+ else "NONE"}
+
+----------------------------------------------------------------------
+ORIGINAL SOURCE EVIDENCE
+----------------------------------------------------------------------
+
+{original_evidence_text}
 """
-        for finding in organized_findings.findings
-    ) or "No organized findings were produced."
+        )
+
+    findings_text = (
+        "\n".join(
+            findings_blocks
+        )
+        if findings_blocks
+        else
+        "NO ORGANIZED FINDINGS WERE PRODUCED."
+    )
+
+    # ==========================================================
+    # TASK
+    # ==========================================================
 
     return Task(
         agent=agent,
+
         output_pydantic=VerifiedFindingsOutput,
+
         description=f"""
 You are the Research Verification Agent.
 
-Research has already been completed.
+Your job is to verify Researcher findings against the
+ORIGINAL SOURCE EVIDENCE supplied below.
 
-The findings below were organized from deterministic evidence.
+You are NOT a researcher.
 
-Your ONLY responsibility is to verify them.
+You MUST NOT search the web.
+
+You MUST NOT use your prior knowledge.
+
+You MUST NOT infer facts that are not supported by the
+original evidence.
 
 ======================================================================
-ORGANIZED FINDINGS
+VALID PYTHON-ASSIGNED SOURCE IDS
+======================================================================
+
+{valid_source_ids_text or "NONE"}
+
+These are the ONLY Source IDs that may appear in your output.
+
+You MUST NEVER create a new Source ID.
+
+You MUST NEVER modify a Source ID.
+
+You MUST NEVER convert a URL, title, domain, or reference number
+into a Source ID.
+
+======================================================================
+RESEARCH FINDINGS TO VERIFY
 ======================================================================
 
 {findings_text}
 
 ======================================================================
-YOUR RESPONSIBILITIES
+VERIFICATION PROCESS
 ======================================================================
 
-For every finding:
+For EACH Researcher finding:
 
-• Verify that the evidence supports the finding.
+STEP 1
+Read the Researcher summary.
 
-• Remove duplicate findings.
+STEP 2
+Read the Researcher evidence.
 
-• Remove irrelevant findings.
+STEP 3
+Identify the Source IDs claimed by the Researcher.
 
-• Remove advertisements.
+STEP 4
+Locate the corresponding ORIGINAL SOURCE EVIDENCE.
 
-• Remove cookie notices.
+STEP 5
+Compare the Researcher claim against the ORIGINAL SOURCE
+EVIDENCE.
 
-• Remove navigation text.
+STEP 6
+Determine whether the original evidence actually supports
+the claim.
 
-Preserve exactly:
+STEP 7
+Return a verification status.
 
-• statistics
+======================================================================
+VERIFICATION STATUS
+======================================================================
 
-• dates
+SUPPORTED
 
-• company names
+Use when the original source evidence directly supports the
+finding.
 
-• product names
+PARTIALLY_SUPPORTED
 
-Never invent:
+Use when the original evidence supports only part of the
+finding, or the wording is broader/stronger than the evidence.
 
-• facts
+CONTRADICTED
 
-• evidence
+Use when the original evidence directly conflicts with the
+finding.
 
-• Source IDs
+INSUFFICIENT_EVIDENCE
 
-Source IDs in your output MUST be a subset of the original
-Source IDs.
+Use when the supplied original evidence does not contain
+enough information to establish the finding.
 
-Never add new Source IDs.
+======================================================================
+SOURCE ID RULE
+======================================================================
 
-Never write URLs.
+Source IDs are owned by Python.
 
-Never write titles.
+The only valid Source IDs are:
 
-Never write domains.
+{valid_source_ids_text or "NONE"}
+
+The output source_ids MUST be a subset of those IDs.
+
+Example:
+
+If valid IDs are:
+
+P1, P2, P3, P4
+
+then these are valid:
+
+["P1"]
+
+["P1", "P3"]
+
+["P2", "P4"]
+
+These are invalid:
+
+["P5"]
+
+["P10"]
+
+["https://example.com"]
+
+["Source 1"]
+
+If a Researcher supplied an invalid Source ID, ignore it.
+
+Do NOT replace it with a guessed Source ID.
+
+======================================================================
+EVIDENCE RULE
+======================================================================
+
+The ORIGINAL SOURCE EVIDENCE is the authoritative evidence.
+
+The Researcher's summary is NOT authoritative.
+
+The Researcher's evidence is NOT authoritative.
+
+If the Researcher says:
+
+"Source P1 proves X"
+
+but the original P1 evidence does not support X:
+
+DO NOT mark the finding as SUPPORTED.
+
+Use the appropriate verification status.
+
+======================================================================
+NO KNOWLEDGE OUTSIDE THE SOURCES
+======================================================================
+
+Do NOT use:
+
+- prior knowledge
+- general knowledge
+- internet knowledge
+- assumptions
+- unstated context
+- information from other sources
+- information from your training data
+
+The supplied original evidence is the ONLY factual basis
+for verification.
+
+======================================================================
+CLAIM PRESERVATION
+======================================================================
+
+Do not strengthen a claim.
+
+Do not introduce new statistics.
+
+Do not introduce new dates.
+
+Do not introduce new company names.
+
+Do not introduce new product names.
+
+Do not introduce facts absent from the original evidence.
+
+If a claim is too strong, downgrade it or mark it
+PARTIALLY_SUPPORTED.
+
+======================================================================
+DUPLICATES AND IRRELEVANT CONTENT
+======================================================================
+
+Remove:
+
+- duplicate findings
+- irrelevant findings
+- advertisements
+- cookie notices
+- navigation text
+- unrelated webpage content
+
+Do not remove a finding merely because it has one source.
+
+A single source can support a finding if the evidence is clear.
 
 ======================================================================
 CONFIDENCE
 ======================================================================
 
-Assign one value only.
+Assign exactly one:
 
 High
-
 Medium
-
 Low
 
-High
+HIGH:
 
-- Multiple supporting Source IDs
-- Strong evidence
+- direct evidence
+- clear support
+- relevant source
+- no material contradiction
 
-Medium
+MEDIUM:
 
-- One clear supporting source
+- reasonable evidence
+- limited source support
+- minor uncertainty
 
-Low
+LOW:
 
-- Weak evidence
-- Missing evidence
-- No Source IDs
+- weak evidence
+- incomplete evidence
+- major uncertainty
+- insufficient evidence
+
+Important:
+
+Confidence does NOT override verification status.
+
+For example:
+
+A finding can be:
+
+verification_status = "INSUFFICIENT_EVIDENCE"
+
+confidence = "Low"
 
 ======================================================================
-OUTPUT LIMITS
+OUTPUT RULES
 ======================================================================
 
-Return NO MORE than the number of findings provided.
+Return NO MORE findings than the number of findings provided.
+
+Each output finding MUST contain:
+
+research_question
+finding
+evidence
+analysis
+confidence
+verification_status
+source_ids
+
+The research_question should exactly match the Researcher's
+research question.
 
 Keep finding under 2 sentences.
 
@@ -152,37 +455,15 @@ Keep evidence under 2 sentences.
 
 Keep analysis under 2 sentences.
 
-Entire response must remain under 900 words.
+Do NOT output URLs.
 
-======================================================================
-OUTPUT FORMAT
-======================================================================
+Do NOT output source titles.
 
-Return findings.
-
-Each finding contains exactly
-
-research_question
-
-finding
-
-evidence
-
-analysis
-
-confidence
-
-source_ids
-
-======================================================================
-IMPORTANT
-======================================================================
-
-Return ONLY a valid VerifiedFindingsOutput object.
+Do NOT output domains.
 
 Do NOT output markdown.
 
-Do NOT output explanations.
+Do NOT output explanations outside the structured output.
 
 Do NOT output notes.
 
@@ -194,27 +475,26 @@ Do NOT output conclusions.
 
 Do NOT output recommendations.
 
-Do NOT output reasoning.
-
 Do NOT output planning text.
 
 Do NOT output chain-of-thought.
 
-The response must be directly parseable into the
-VerifiedFindingsOutput schema.
-""",
-        expected_output="""
 Return ONLY a valid VerifiedFindingsOutput object.
+""",
 
-Each finding contains
+        expected_output="""
+A valid VerifiedFindingsOutput object.
+
+Each finding contains:
 
 - research_question
 - finding
 - evidence
 - analysis
 - confidence
+- verification_status
 - source_ids
 
-Return valid structured output only.
+Return structured output only.
 """,
     )

@@ -14,10 +14,15 @@ Layout:
 
 from __future__ import annotations
 
+import uuid
+
 import streamlit as st
 
 from crews.research_crew import ResearchCrew
+from services.auth import require_login
+from services.rate_limiter import check_and_record, runs_today
 from services.streaming_service import StreamingService
+from ui.theme import inject_custom_css
 
 PAGE_TITLE = "AI Research Agent"
 
@@ -27,6 +32,7 @@ def _init_session_state() -> None:
         "topic_input": "",
         "result": None,
         "is_running": False,
+        "session_id": uuid.uuid4().hex,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -41,6 +47,11 @@ def _clear() -> None:
 
 def render() -> None:
     st.set_page_config(page_title=PAGE_TITLE, page_icon="🔬", layout="centered")
+    inject_custom_css()
+
+    if not require_login():
+        return
+
     _init_session_state()
 
     st.title("🔬 AI Research Agent")
@@ -67,8 +78,14 @@ def render() -> None:
         if not topic.strip():
             st.warning("Please enter a research topic first.")
         else:
-            st.session_state["is_running"] = True
-            _run_pipeline(topic.strip())
+            limit = check_and_record(st.session_state["session_id"])
+            if not limit.allowed:
+                st.error(f"⏳ {limit.reason}")
+            else:
+                st.session_state["is_running"] = True
+                _run_pipeline(topic.strip())
+
+    st.caption(f"Research runs today: {runs_today()}")
 
     result = st.session_state.get("result")
     if result:
